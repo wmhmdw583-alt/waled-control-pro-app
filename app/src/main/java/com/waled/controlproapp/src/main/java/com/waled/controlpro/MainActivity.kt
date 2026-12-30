@@ -62,7 +62,7 @@ class MainActivity : AppCompatActivity() {
 
         btnActivate.setOnClickListener {
             val licenseKey = keyInput.text.toString().trim()
-            val deviceId = getDeviceId()
+            val deviceId = getAndroidDeviceId()
             statusText.text = "جاري التفعيل..."
             Thread {
                 val (code, body) = ApiClient.activateDevice(licenseKey, deviceId)
@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnReport.setOnClickListener {
-            val deviceId = getDeviceId()
+            val deviceId = getAndroidDeviceId()
             val battery = getBatteryPercent()
             val adminActive = dpm.isAdminActive(adminComponent)
             statusText.text = "جاري إرسال التقرير..."
@@ -88,7 +88,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getDeviceId(): String {
+    private fun getAndroidDeviceId(): String {
         return Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
             ?: "android-device"
     }
