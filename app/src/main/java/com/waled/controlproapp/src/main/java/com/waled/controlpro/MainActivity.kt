@@ -50,11 +50,26 @@ import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
+    private enum class ScreenMode {
+        ACTIVATION,
+        DASHBOARD,
+        CODES_LIST,
+        CODE_DETAIL,
+        DEVICES_LIST,
+        DEVICE_DETAIL,
+        GENERATED_CODE
+    }
+
     private val prefs by lazy { getSharedPreferences("waled_control_prefs", Context.MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private var timerRunnable: Runnable? = null
     private var activeRingtone: Ringtone? = null
     private var splashShownThisSession = false
+
+    private var currentScreen = ScreenMode.ACTIVATION
+    private var selectedCodeKey: String? = null
+    private var selectedDeviceId: String? = null
+    private var lastGeneratedCode: String? = null
 
     private lateinit var rootContainer: LinearLayout
     private lateinit var countdownText: TextView
@@ -62,6 +77,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val REQ_NOTIFICATIONS = 1001
         private const val REQ_EXTRA_PERMS = 1002
+
         private const val KEY_CODE = "license_code"
         private const val KEY_EXPIRES = "license_expires_at"
         private const val KEY_IS_ADMIN = "license_is_admin"
@@ -88,7 +104,7 @@ class MainActivity : ComponentActivity() {
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(40, 56, 40, 64)
+            setPadding(36, 52, 36, 64)
         }
         scrollView.addView(rootContainer)
         setContentView(scrollView)
@@ -97,7 +113,10 @@ class MainActivity : ComponentActivity() {
 
         if (!splashShownThisSession) {
             splashShownThisSession = true
-            renderElectricIntro { renderScreen() }
+            renderElectricIntro {
+                currentScreen = if (hasValidLicense()) ScreenMode.DASHBOARD else ScreenMode.ACTIVATION
+                renderScreen()
+            }
         } else {
             renderScreen()
         }
@@ -114,6 +133,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         stopTimer()
         stopLocalAlert()
+        handler.removeCallbacksAndMessages(null)
     }
 
     private fun renderElectricIntro(onDone: () -> Unit) {
@@ -124,7 +144,9 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = createPillDrawable("#02140A", NEON_BORDER, 4, 44f)
-            setPadding(36, 90, 36, 90)
+            setPadding(36, 84, 36, 84)
+            scaleX = 0.65f
+            scaleY = 0.65f
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -143,28 +165,22 @@ class MainActivity : ComponentActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(0, 18, 0, 8)
+            setPadding(0, 16, 0, 8)
         }
         val statusTv = TextView(this).apply {
-            text = "جاري تهيئة النظام الكهربائي..."
+            text = "جاري تشغيل النبض الكهربائي..."
             textSize = 15f
             setTextColor(Color.parseColor(GOLD_ADMIN))
             gravity = Gravity.CENTER
         }
-        val skipBtn = Button(this).apply {
-            text = "تخطي المقدمة"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            background = createPillDrawable("#0B4F2B", NEON_BORDER, 2, 30f)
+        val skipBtn = actionButton("تخطي المقدمة", "#0B4F2B", NEON_BORDER) {
+            handler.removeCallbacksAndMessages(null)
+            onDone()
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 32 }
-            setOnClickListener {
-                handler.removeCallbacksAndMessages(null)
-                onDone()
-            }
+            ).apply { topMargin = 28 }
         }
 
         box.addView(boltTv)
@@ -173,32 +189,37 @@ class MainActivity : ComponentActivity() {
         box.addView(skipBtn)
         rootContainer.addView(box)
 
+        box.animate().scaleX(1f).scaleY(1f).setDuration(420L).start()
         playElectricPulseSound()
 
         var step = 0
         val flicker = object : Runnable {
             override fun run() {
                 step++
-                val isFlash = step % 2 == 1
-                box.setBackgroundColor(Color.parseColor(if (isFlash) "#0E3F24" else "#020B06"))
-                boltTv.setTextColor(Color.parseColor(if (isFlash) GOLD_ADMIN else NEON_BORDER))
-                statusTv.text = if (step < 4) "نبض كهربائي #$step..." else "اكتمال التهيئة"
+                val flash = step % 2 == 1
+                box.background = createPillDrawable(
+                    if (flash) "#0E3F24" else "#020B06",
+                    if (flash) GOLD_ADMIN else NEON_BORDER,
+                    4,
+                    44f
+                )
+                boltTv.setTextColor(Color.parseColor(if (flash) GOLD_ADMIN else NEON_BORDER))
+                statusTv.text = if (step < 5) "تهيئة النظام #$step..." else "جاهز للدخول"
                 if (step < 6) {
-                    handler.postDelayed(this, 180L)
+                    handler.postDelayed(this, 220L)
                 } else {
                     onDone()
                 }
             }
         }
-        handler.post(flicker)
+        handler.postDelayed(flicker, 150L)
     }
 
     private fun playElectricPulseSound() {
         Thread {
             try {
                 val sampleRate = 22050
-                val durationSec = 0.45
-                val count = (sampleRate * durationSec).toInt()
+                val count = (sampleRate * 0.45).toInt()
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -222,7 +243,10 @@ class MainActivity : ComponentActivity() {
                     val t = i.toDouble() / sampleRate
                     val buzz = sin(2.0 * Math.PI * 140.0 * t) + 0.5 * sin(2.0 * Math.PI * 420.0 * t)
                     val env = 1.0 - (i.toDouble() / count)
-                    pcm[i] = (buzz * env * Short.MAX_VALUE * 0.25).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    pcm[i] = (buzz * env * Short.MAX_VALUE * 0.25)
+                        .toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
                 }
                 track.write(pcm, 0, pcm.size)
                 track.play()
@@ -236,7 +260,13 @@ class MainActivity : ComponentActivity() {
     private fun ensureDefaultStore() {
         if (!prefs.contains(KEY_CODES_JSON)) {
             val root = JSONObject().apply {
-                put(DEFAULT_ADMIN_CODE, JSONObject().put("type", "admin").put("active", true))
+                put(
+                    DEFAULT_ADMIN_CODE,
+                    JSONObject()
+                        .put("type", "admin")
+                        .put("active", true)
+                        .put("expires_at", System.currentTimeMillis() + 365L * 86_400_000L)
+                )
             }
             prefs.edit().putString(KEY_CODES_JSON, root.toString()).apply()
         }
@@ -255,10 +285,17 @@ class MainActivity : ComponentActivity() {
         Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "UNKNOWN_DEVICE"
 
     private fun renderScreen() {
-        if (hasValidLicense()) {
-            renderActivatedScreen()
-        } else {
-            renderActivationScreen()
+        if (!hasValidLicense() && currentScreen != ScreenMode.ACTIVATION) {
+            currentScreen = ScreenMode.ACTIVATION
+        }
+        when (currentScreen) {
+            ScreenMode.ACTIVATION -> renderActivationScreen()
+            ScreenMode.DASHBOARD -> renderDashboardScreen()
+            ScreenMode.CODES_LIST -> renderCodesListScreen()
+            ScreenMode.CODE_DETAIL -> renderCodeDetailScreen()
+            ScreenMode.DEVICES_LIST -> renderDevicesListScreen()
+            ScreenMode.DEVICE_DETAIL -> renderDeviceDetailScreen()
+            ScreenMode.GENERATED_CODE -> renderGeneratedCodeScreen()
         }
     }
 
@@ -270,11 +307,10 @@ class MainActivity : ComponentActivity() {
 
         val codes = getCodesMap()
         if (codes.has(code)) {
-            val active = codes.optJSONObject(code)?.optBoolean("active", true) ?: true
-            if (!active) return false
+            val obj = codes.optJSONObject(code)
+            if (obj != null && !obj.optBoolean("active", true)) return false
         }
-        val devices = getDevicesMap()
-        val devObj = devices.optJSONObject(currentDeviceId())
+        val devObj = getDevicesMap().optJSONObject(currentDeviceId())
         if (devObj != null && devObj.optBoolean("blocked", false)) return false
         return true
     }
@@ -287,8 +323,8 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = createNeonBackground(hasArtwork = true)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 540).apply {
-                bottomMargin = 24
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 500).apply {
+                bottomMargin = 22
             }
         }
         val resId = resources.getIdentifier("bg_neon_crown", "drawable", packageName)
@@ -303,16 +339,10 @@ class MainActivity : ComponentActivity() {
             })
         } else {
             heroBox.addView(TextView(this).apply {
-                text = "♛"
-                textSize = 68f
-                setTextColor(Color.parseColor(NEON_BORDER))
-                gravity = Gravity.CENTER
-            })
-            heroBox.addView(TextView(this).apply {
-                text = "WALED CONTROL PRO"
-                textSize = 22f
+                text = "♛\nWALED CONTROL PRO"
+                textSize = 26f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
+                setTextColor(Color.parseColor(NEON_BORDER))
                 gravity = Gravity.CENTER
             })
         }
@@ -327,51 +357,47 @@ class MainActivity : ComponentActivity() {
             maxLines = 1
             inputType = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = createPillDrawable(NEON_DARK, NEON_BORDER, 4, 90f)
-            setPadding(44, 34, 44, 34)
+            setPadding(44, 32, 44, 32)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 20
+                bottomMargin = 18
             }
         }
 
-        val activateBtn = Button(this).apply {
-            text = "»   تفعيل الكود"
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            background = createPillDrawable("#0B4F2B", NEON_BORDER, 4, 90f)
-            setPadding(36, 34, 36, 34)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 20
-            }
-        }
-
-        activateBtn.setOnClickListener {
+        val activateBtn = actionButton("»   تفعيل الكود", "#0B4F2B", NEON_BORDER) {
             val entered = codeInput.text.toString().trim().uppercase()
             if (entered.length < 4) {
                 Toast.makeText(this, "أدخل كوداً صحيحاً", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+                return@actionButton
             }
 
             val codes = getCodesMap()
             val entryObj = codes.optJSONObject(entered)
             if (entryObj != null && !entryObj.optBoolean("active", true)) {
                 Toast.makeText(this, "هذا الكود موقوف من الإدارة", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
+                return@actionButton
             }
 
-            val isAdmin = entered == DEFAULT_ADMIN_CODE || entered.startsWith("ADMIN-") || entryObj?.optString("type") == "admin"
+            val isAdmin = entered == DEFAULT_ADMIN_CODE ||
+                entered.startsWith("ADMIN-") ||
+                entryObj?.optString("type") == "admin"
 
             if (!isAdmin && !hasAllRequiredPermissionsForUser()) {
-                Toast.makeText(this, "يجب الموافقة على جميع الصلاحيات أولاً قبل تفعيل كود المستخدم", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "يجب الموافقة على جميع الصلاحيات أولاً قبل تفعيل كود المستخدم",
+                    Toast.LENGTH_LONG
+                ).show()
                 requestAllUserPermissions()
-                return@setOnClickListener
+                return@actionButton
             }
 
-            val durationMs = if (isAdmin) 365L * 86400_000L else 30L * 86400_000L
+            val storedExp = entryObj?.optLong("expires_at", 0L) ?: 0L
+            val durationMs = if (isAdmin) 365L * 86_400_000L else 30L * 86_400_000L
+            val expiresAt = if (storedExp > System.currentTimeMillis()) storedExp else System.currentTimeMillis() + durationMs
+
             prefs.edit()
                 .putString(KEY_CODE, entered)
-                .putLong(KEY_EXPIRES, System.currentTimeMillis() + durationMs)
+                .putLong(KEY_EXPIRES, expiresAt)
                 .putBoolean(KEY_IS_ADMIN, isAdmin)
                 .putBoolean(KEY_REVOKED, false)
                 .apply()
@@ -384,12 +410,18 @@ class MainActivity : ComponentActivity() {
                     .put("code", entered)
                     .put("role", if (isAdmin) "admin" else "user")
                     .put("blocked", false)
+                    .put("battery", getBatteryPercent())
                     .put("last_seen", System.currentTimeMillis())
             )
             saveDevicesMap(devices)
 
+            currentScreen = ScreenMode.DASHBOARD
             renderScreen()
             if (isAdmin && !isDeviceAdminActive()) requestDeviceAdminPermission()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 18
+            }
         }
 
         rootContainer.addView(heroBox)
@@ -398,7 +430,7 @@ class MainActivity : ComponentActivity() {
         rootContainer.addView(buildPermissionsPanel(isAdmin = false))
     }
 
-    private fun renderActivatedScreen() {
+    private fun renderDashboardScreen() {
         stopTimer()
         rootContainer.removeAllViews()
 
@@ -409,15 +441,15 @@ class MainActivity : ComponentActivity() {
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = createPillDrawable(NEON_DARK, if (isAdmin) GOLD_ADMIN else NEON_BORDER, 3, 44f)
-            setPadding(36, 40, 36, 40)
+            background = createPillDrawable(NEON_DARK, if (isAdmin) GOLD_ADMIN else NEON_BORDER, 3, 40f)
+            setPadding(32, 36, 32, 36)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 20
+                bottomMargin = 18
             }
         }
         statusCard.addView(TextView(this).apply {
             text = if (isAdmin) "♛  وضع الإدارة (أدمن) مفعّل" else "✓  التفعيل نشط"
-            textSize = 22f
+            textSize = 21f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor(if (isAdmin) GOLD_ADMIN else NEON_BORDER))
             gravity = Gravity.CENTER
@@ -427,36 +459,30 @@ class MainActivity : ComponentActivity() {
             textSize = 13f
             setTextColor(Color.parseColor(TEXT_MUTED))
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 14)
+            setPadding(0, 8, 0, 12)
         })
         countdownText = TextView(this).apply {
             text = formatRemaining(expiresAt - System.currentTimeMillis())
-            textSize = 20f
+            textSize = 19f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
         statusCard.addView(countdownText)
         rootContainer.addView(statusCard)
+
         rootContainer.addView(buildPermissionsPanel(isAdmin = isAdmin))
 
         if (isAdmin) {
-            rootContainer.addView(buildAdminFullConsole())
-            rootContainer.addView(Button(this).apply {
-                text = "إيقاف الكود الحالي (أدمن)"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                isAllCaps = false
-                background = createPillDrawable("#4A1010", "#EF4444", 3, 40f)
-                setPadding(28, 26, 28, 26)
+            rootContainer.addView(buildAdminConsole())
+            rootContainer.addView(actionButton("إيقاف الكود الحالي (أدمن)", "#4A1010", "#EF4444") {
+                stopLocalAlert()
+                prefs.edit().putBoolean(KEY_REVOKED, true).remove(KEY_CODE).remove(KEY_EXPIRES).putBoolean(KEY_IS_ADMIN, false).apply()
+                currentScreen = ScreenMode.ACTIVATION
+                renderScreen()
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = 18
-                }
-                setOnClickListener {
-                    stopLocalAlert()
-                    prefs.edit().putBoolean(KEY_REVOKED, true).remove(KEY_CODE).remove(KEY_EXPIRES).putBoolean(KEY_IS_ADMIN, false).apply()
-                    renderActivationScreen()
                 }
             })
         }
@@ -464,7 +490,7 @@ class MainActivity : ComponentActivity() {
         startTimer(expiresAt)
     }
 
-    private fun buildAdminFullConsole(): LinearLayout {
+    private fun buildAdminConsole(): LinearLayout {
         val codes = getCodesMap()
         val devices = getDevicesMap()
         val battery = getBatteryPercent()
@@ -473,144 +499,290 @@ class MainActivity : ComponentActivity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = createPillDrawable("#061A10", GOLD_ADMIN, 2, 36f)
-            setPadding(28, 28, 28, 28)
+            setPadding(26, 26, 26, 26)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = 18
             }
         }
-
-        val infoTv = TextView(this).apply {
-            text = "♛ غرفة تحكم الأدمن الكاملة\n" +
-                "البطارية: ${if (battery >= 0) "$battery%" else "غير متاح"} | الإنترنت: $netText\n" +
-                "عدد الأكواد: ${codes.length()} | الأجهزة المسجلة: ${devices.length()}"
+        panel.addView(TextView(this).apply {
+            text = "♛ غرفة تحكم الأدمن\nالبطارية: ${if (battery >= 0) "$battery%" else "غير متاح"} | الشبكة: $netText\nالأكواد: ${codes.length()} | الأجهزة: ${devices.length()}"
             textSize = 14f
             setTextColor(Color.parseColor(TEXT_MUTED))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 16)
-        }
-        panel.addView(infoTv)
+            setPadding(0, 0, 0, 14)
+        })
 
-        fun addAction(label: String, bg: String, stroke: String, action: () -> Unit) {
-            panel.addView(Button(this).apply {
-                text = label
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                isAllCaps = false
-                background = createPillDrawable(bg, stroke, 2, 30f)
-                setPadding(18, 22, 18, 22)
+        fun addBtn(label: String, bg: String, stroke: String, action: () -> Unit) {
+            panel.addView(actionButton(label, bg, stroke, action).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = 10
                 }
-                setOnClickListener { action() }
             })
         }
 
-        addAction("👑 إنشاء كود أدمن جديد", "#0A3B22", GOLD_ADMIN) {
-            val newCode = "ADMIN-${randomHex(6)}"
+        addBtn("👑 إنشاء كود أدمن جديد", "#0A3B22", GOLD_ADMIN) {
+            val code = "ADMIN-${randomHex(6)}"
             val map = getCodesMap()
-            map.put(newCode, JSONObject().put("type", "admin").put("active", true))
+            map.put(code, JSONObject().put("type", "admin").put("active", true).put("expires_at", System.currentTimeMillis() + 365L * 86_400_000L))
             saveCodesMap(map)
-            copyToClipboard(newCode, "تم نسخ كود الأدمن: $newCode")
-            renderActivatedScreen()
+            lastGeneratedCode = code
+            currentScreen = ScreenMode.GENERATED_CODE
+            renderScreen()
         }
-
-        addAction("🎟️ إنشاء كود مستخدم جديد", "#0A3B22", NEON_BORDER) {
-            val newCode = "WALED-${randomHex(6)}"
+        addBtn("🎟️ إنشاء كود مستخدم جديد", "#0A3B22", NEON_BORDER) {
+            val code = "WALED-${randomHex(6)}"
             val map = getCodesMap()
-            map.put(newCode, JSONObject().put("type", "user").put("active", true))
+            map.put(code, JSONObject().put("type", "user").put("active", true).put("expires_at", System.currentTimeMillis() + 30L * 86_400_000L))
             saveCodesMap(map)
-            copyToClipboard(newCode, "تم نسخ كود المستخدم: $newCode")
-            renderActivatedScreen()
+            lastGeneratedCode = code
+            currentScreen = ScreenMode.GENERATED_CODE
+            renderScreen()
         }
-
-        addAction("📋 عرض / نسخ كل الأكواد", "#0D2419", "#22C55E") {
-            val summary = buildCodesSummary(getCodesMap())
-            copyToClipboard(summary, "تم نسخ قائمة الأكواد")
-            Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
+        addBtn("📋 إدارة الأكواد (تمديد / إيقاف / حذف)", "#0D2419", "#22C55E") {
+            currentScreen = ScreenMode.CODES_LIST
+            renderScreen()
         }
-
-        addAction("📱 عرض الأجهزة المسجلة", "#0D2419", "#22C55E") {
-            val summary = buildDevicesSummary(getDevicesMap())
-            copyToClipboard(summary, "تم نسخ قائمة الأجهزة")
-            Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
+        addBtn("📱 الأجهزة المسجلة والتحكم بها", "#0D2419", "#22C55E") {
+            currentScreen = ScreenMode.DEVICES_LIST
+            renderScreen()
         }
-
-        addAction("⛔ تبديل حالة إيقاف الجهاز الحالي", "#3A1D08", "#F59E0B") {
-            val map = getDevicesMap()
-            val devId = currentDeviceId()
-            val cur = map.optJSONObject(devId) ?: JSONObject().put("code", prefs.getString(KEY_CODE, "")).put("blocked", false)
-            val nextBlocked = !cur.optBoolean("blocked", false)
-            cur.put("blocked", nextBlocked)
-            map.put(devId, cur)
-            saveDevicesMap(map)
-            Toast.makeText(this, if (nextBlocked) "تم حظر الجهاز محلياً" else "تم فك حظر الجهاز", Toast.LENGTH_SHORT).show()
-        }
-
-        addAction("🖼️ فتح معرض الصور المحلي", "#0A3B22", NEON_BORDER) {
-            startActivity(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
-        }
-
-        addAction("📂 فحص مجلد ملفات التطبيق المحلي", "#0A3B22", NEON_BORDER) {
-            val files = filesDir.listFiles()?.joinToString(", ") { it.name }.orEmpty()
-            Toast.makeText(this, if (files.isBlank()) "لا توجد ملفات داخلية" else "الملفات: $files", Toast.LENGTH_LONG).show()
-        }
-
-        addAction("🔊 تشغيل تنبيه صوتي + اهتزاز مستمر", "#132A4A", "#38BDF8") {
-            startLocalAlert(withSound = true)
-        }
-
-        addAction("📳 تشغيل اهتزاز مستمر فقط", "#132A4A", "#38BDF8") {
-            startLocalAlert(withSound = false)
-        }
-
-        addAction("⏹️ إيقاف التنبيه والاهتزاز فوراً", "#4A1010", "#EF4444") {
-            stopLocalAlert()
-            Toast.makeText(this, "تم إيقاف التنبيه", Toast.LENGTH_SHORT).show()
-        }
-
-        addAction("📤 تصدير JSON للبوت (نسخ)", "#062B17", GOLD_ADMIN) {
+        addBtn("📤 تصدير JSON للبوت (نسخ)", "#062B17", GOLD_ADMIN) {
             val exportObj = JSONObject()
                 .put("codes", getCodesMap())
                 .put("devices", getDevicesMap())
                 .put("local_files", JSONArray(File(filesDir.absolutePath).list()?.toList() ?: emptyList<String>()))
-            copyToClipboard(exportObj.toString(2), "تم نسخ تقرير JSON للمزامنة مع البوت")
+            copyToClipboard(exportObj.toString(2), "تم نسخ تقرير JSON للبوت")
         }
-
         return panel
     }
 
-    private fun buildCodesSummary(map: JSONObject): String {
-        if (map.length() == 0) return "لا توجد أكواد"
-        val sb = StringBuilder()
-        map.keys().forEach { k ->
-            val obj = map.optJSONObject(k)
-            val status = if (obj?.optBoolean("active", true) == true) "نشط" else "موقوف"
-            sb.append("$k (${obj?.optString("type")} - $status)\n")
+    private fun renderGeneratedCodeScreen() {
+        stopTimer()
+        rootContainer.removeAllViews()
+        val code = lastGeneratedCode ?: ""
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = createPillDrawable(NEON_DARK, GOLD_ADMIN, 3, 40f)
+            setPadding(32, 48, 32, 48)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 20
+            }
         }
-        return sb.toString().trim()
+        card.addView(TextView(this).apply {
+            text = "تم إنشاء الكود بنجاح"
+            textSize = 18f
+            setTextColor(Color.parseColor(NEON_BORDER))
+        })
+        card.addView(TextView(this).apply {
+            text = code
+            textSize = 26f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, 18, 0, 24)
+        })
+        card.addView(actionButton("📋 نسخ الكود الآن", "#0B4F2B", NEON_BORDER) {
+            copyToClipboard(code, "تم نسخ الكود: $code")
+        })
+        rootContainer.addView(card)
+        rootContainer.addView(actionButton("⬅️ رجوع للوحة التحكم", "#071910", "#14532D") {
+            currentScreen = ScreenMode.DASHBOARD
+            renderScreen()
+        })
     }
 
-    private fun buildDevicesSummary(map: JSONObject): String {
-        if (map.length() == 0) return "لا توجد أجهزة مسجلة"
-        val sb = StringBuilder()
-        map.keys().forEach { id ->
-            val obj = map.optJSONObject(id)
-            val state = if (obj?.optBoolean("blocked", false) == true) "محظور" else "نشط"
-            sb.append("$id | ${obj?.optString("code")} | $state\n")
+    private fun renderCodesListScreen() {
+        stopTimer()
+        rootContainer.removeAllViews()
+        val codes = getCodesMap()
+
+        rootContainer.addView(TextView(this).apply {
+            text = "📋 قائمة الأكواد (${codes.length()})"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(GOLD_ADMIN))
+            setPadding(0, 0, 0, 16)
+        })
+
+        codes.keys().forEach { key ->
+            val obj = codes.optJSONObject(key)
+            val state = if (obj?.optBoolean("active", true) == true) "نشط" else "موقوف"
+            rootContainer.addView(actionButton("$key  |  $state", "#062B17", NEON_BORDER) {
+                selectedCodeKey = key
+                currentScreen = ScreenMode.CODE_DETAIL
+                renderScreen()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 10
+                }
+            })
         }
-        return sb.toString().trim()
+
+        rootContainer.addView(actionButton("⬅️ رجوع", "#071910", "#14532D") {
+            currentScreen = ScreenMode.DASHBOARD
+            renderScreen()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 16
+            }
+        })
     }
 
-    private fun randomHex(len: Int): String {
-        val rnd = SecureRandom()
-        return (1..len).joinToString("") { rnd.nextInt(16).toString(16).uppercase() }
+    private fun renderCodeDetailScreen() {
+        stopTimer()
+        rootContainer.removeAllViews()
+        val key = selectedCodeKey ?: run {
+            currentScreen = ScreenMode.CODES_LIST
+            renderScreen()
+            return
+        }
+        val codes = getCodesMap()
+        val obj = codes.optJSONObject(key) ?: JSONObject().put("type", "user").put("active", true)
+        val active = obj.optBoolean("active", true)
+        val exp = obj.optLong("expires_at", System.currentTimeMillis())
+
+        rootContainer.addView(TextView(this).apply {
+            text = "إدارة الكود: $key\nالنوع: ${obj.optString("type")} | الحالة: ${if (active) "نشط" else "موقوف"}\nالمتبقي: ${formatRemaining(exp - System.currentTimeMillis())}"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 20)
+        })
+
+        rootContainer.addView(actionButton("➕ تمديد 30 يوماً", "#0A3B22", NEON_BORDER) {
+            extendCodeExpiry(key, 30L)
+        }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+
+        rootContainer.addView(actionButton(if (active) "⛔ إيقاف الكود" else "✅ تفعيل الكود", "#3A1D08", "#F59E0B") {
+            obj.put("active", !active)
+            codes.put(key, obj)
+            saveCodesMap(codes)
+            renderCodeDetailScreen()
+        }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+
+        rootContainer.addView(actionButton("🗑️ حذف الكود", "#4A1010", "#EF4444") {
+            codes.remove(key)
+            saveCodesMap(codes)
+            currentScreen = ScreenMode.CODES_LIST
+            renderScreen()
+        }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 16 } })
+
+        rootContainer.addView(actionButton("⬅️ رجوع للأكواد", "#071910", "#14532D") {
+            currentScreen = ScreenMode.CODES_LIST
+            renderScreen()
+        })
     }
 
-    private fun copyToClipboard(text: String, toast: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("waled_pro", text))
-        Toast.makeText(this, toast, Toast.LENGTH_SHORT).show()
+    private fun renderDevicesListScreen() {
+        stopTimer()
+        rootContainer.removeAllViews()
+        val devices = getDevicesMap()
+
+        rootContainer.addView(TextView(this).apply {
+            text = "📱 الأجهزة المسجلة (${devices.length()})"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(GOLD_ADMIN))
+            setPadding(0, 0, 0, 16)
+        })
+
+        devices.keys().forEach { devId ->
+            val obj = devices.optJSONObject(devId)
+            val blocked = obj?.optBoolean("blocked", false) == true
+            rootContainer.addView(actionButton("$devId  |  ${if (blocked) "محظور" else "نشط"}", "#062B17", NEON_BORDER) {
+                selectedDeviceId = devId
+                currentScreen = ScreenMode.DEVICE_DETAIL
+                renderScreen()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 10
+                }
+            })
+        }
+
+        rootContainer.addView(actionButton("⬅️ رجوع", "#071910", "#14532D") {
+            currentScreen = ScreenMode.DASHBOARD
+            renderScreen()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 16
+            }
+        })
+    }
+
+    private fun renderDeviceDetailScreen() {
+        stopTimer()
+        rootContainer.removeAllViews()
+        val devId = selectedDeviceId ?: run {
+            currentScreen = ScreenMode.DEVICES_LIST
+            renderScreen()
+            return
+        }
+        val devices = getDevicesMap()
+        val obj = devices.optJSONObject(devId) ?: JSONObject()
+        val blocked = obj.optBoolean("blocked", false)
+        val isCurrent = devId == currentDeviceId()
+
+        rootContainer.addView(TextView(this).apply {
+            text = "الجهاز: $devId\nالكود: ${obj.optString("code", "-")}\nالبطارية المسجلة: ${obj.optInt("battery", getBatteryPercent())}%\nالحالة: ${if (blocked) "محظور" else "نشط"}"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 18)
+        })
+
+        fun addDevBtn(label: String, bg: String, stroke: String, action: () -> Unit) {
+            rootContainer.addView(actionButton(label, bg, stroke, action).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 10
+                }
+            })
+        }
+
+        addDevBtn(if (blocked) "✅ فك حظر الجهاز" else "⛔ حظر الجهاز", "#3A1D08", "#F59E0B") {
+            obj.put("blocked", !blocked)
+            devices.put(devId, obj)
+            saveDevicesMap(devices)
+            renderDeviceDetailScreen()
+        }
+        addDevBtn("🔊 تنبيه صوتي + اهتزاز (الجهاز الحالي)", "#132A4A", "#38BDF8") {
+            if (!isCurrent) Toast.makeText(this, "التنبيه المباشر يعمل على الجهاز الحالي فقط بدون خادم", Toast.LENGTH_LONG).show()
+            startLocalAlert(withSound = true)
+        }
+        addDevBtn("📳 اهتزاز فقط (الجهاز الحالي)", "#132A4A", "#38BDF8") {
+            if (!isCurrent) Toast.makeText(this, "الاهتزاز المباشر يعمل على الجهاز الحالي فقط بدون خادم", Toast.LENGTH_LONG).show()
+            startLocalAlert(withSound = false)
+        }
+        addDevBtn("⏹️ إيقاف التنبيه فوراً", "#4A1010", "#EF4444") {
+            stopLocalAlert()
+        }
+        addDevBtn("🖼️ فتح معرض الصور المحلي", "#0A3B22", NEON_BORDER) {
+            startActivity(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
+        }
+        addDevBtn("📂 فحص ملفات التطبيق المحلية", "#0A3B22", NEON_BORDER) {
+            val names = filesDir.list()?.joinToString(", ").orEmpty()
+            Toast.makeText(this, if (names.isBlank()) "لا توجد ملفات داخلية" else names, Toast.LENGTH_LONG).show()
+        }
+        addDevBtn("⬅️ رجوع للأجهزة", "#071910", "#14532D") {
+            currentScreen = ScreenMode.DEVICES_LIST
+            renderScreen()
+        }
+    }
+
+    private fun extendCodeExpiry(code: String, extraDays: Long) {
+        val codes = getCodesMap()
+        val obj = codes.optJSONObject(code) ?: JSONObject().put("type", "user").put("active", true)
+        val base = maxOf(obj.optLong("expires_at", 0L), System.currentTimeMillis())
+        val nextExp = base + extraDays * 86_400_000L
+        obj.put("expires_at", nextExp)
+        obj.put("active", true)
+        codes.put(code, obj)
+        saveCodesMap(codes)
+        if (prefs.getString(KEY_CODE, "") == code) {
+            prefs.edit().putLong(KEY_EXPIRES, nextExp).apply()
+        }
+        renderCodeDetailScreen()
     }
 
     private fun buildPermissionsPanel(isAdmin: Boolean): LinearLayout {
@@ -620,7 +792,7 @@ class MainActivity : ComponentActivity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = createPillDrawable("#071910", "#14532D", 2, 40f)
-            setPadding(30, 30, 30, 30)
+            setPadding(28, 28, 28, 28)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         panel.addView(TextView(this).apply {
@@ -638,29 +810,20 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 12)
         })
-        panel.addView(Button(this).apply {
-            text = if (adminActive) "إدارة / مراجعة صلاحية المشرف" else "تفعيل صلاحية مشرف الجهاز"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            background = createPillDrawable("#0A3B22", NEON_BORDER, 3, 40f)
-            setPadding(24, 26, 24, 26)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 14
-            }
-            setOnClickListener { requestDeviceAdminPermission() }
-        })
-        panel.addView(Button(this).apply {
-            text = if (notifActive) "الإشعارات مفعّلة ✓" else "طلب صلاحية الإشعارات"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            background = createPillDrawable("#0D2419", "#22C55E", 2, 40f)
-            setPadding(24, 24, 24, 24)
-            setOnClickListener { requestNotificationPermissionIfNeeded(forceToast = true) }
-        })
+        if (!adminActive) {
+            panel.addView(actionButton("تفعيل صلاحية مشرف الجهاز", "#0A3B22", NEON_BORDER) {
+                requestDeviceAdminPermission()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 12
+                }
+            })
+        }
+        if (!notifActive) {
+            panel.addView(actionButton("طلب صلاحية الإشعارات", "#0D2419", "#22C55E") {
+                requestNotificationPermissionIfNeeded(forceToast = true)
+            })
+        }
         if (isAdmin) {
             panel.addView(TextView(this).apply {
                 text = "وضع الأدمن نشط: الكود محمي من الإزالة المباشرة"
@@ -672,6 +835,18 @@ class MainActivity : ComponentActivity() {
         }
         return panel
     }
+
+    private fun actionButton(text: String, bgHex: String, strokeHex: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = createPillDrawable(bgHex, strokeHex, 2, 34f)
+            setPadding(20, 24, 20, 24)
+            setOnClickListener { onClick() }
+        }
 
     private fun hasAllRequiredPermissionsForUser(): Boolean {
         val adminOk = isDeviceAdminActive()
@@ -754,7 +929,8 @@ class MainActivity : ComponentActivity() {
                 val remaining = expiresAt - System.currentTimeMillis()
                 if (remaining <= 0L) {
                     prefs.edit().remove(KEY_CODE).remove(KEY_EXPIRES).putBoolean(KEY_IS_ADMIN, false).apply()
-                    renderActivationScreen()
+                    currentScreen = ScreenMode.ACTIVATION
+                    renderScreen()
                 } else {
                     countdownText.text = formatRemaining(remaining)
                     handler.postDelayed(this, 1000L)
@@ -816,6 +992,17 @@ class MainActivity : ComponentActivity() {
         } else if (forceToast) {
             Toast.makeText(this, "الإشعارات مفعّلة تلقائياً", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun randomHex(len: Int): String {
+        val rnd = SecureRandom()
+        return (1..len).joinToString("") { rnd.nextInt(16).toString(16).uppercase() }
+    }
+
+    private fun copyToClipboard(text: String, toast: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("waled_pro", text))
+        Toast.makeText(this, toast, Toast.LENGTH_SHORT).show()
     }
 
     private fun createNeonBackground(hasArtwork: Boolean): GradientDrawable =
