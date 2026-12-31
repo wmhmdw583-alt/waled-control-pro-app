@@ -4,9 +4,13 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -62,7 +66,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // فرض اتجاه RTL عربي 100%
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
         licensePrefs = LicensePrefs(this)
 
@@ -84,7 +87,6 @@ class MainActivity : AppCompatActivity() {
         stopCountdown()
     }
 
-    // 1) شاشة إدخال الكود وزر التفعيل فقط
     private fun showActivationScreen() {
         stopCountdown()
         rootContainer.removeAllViews()
@@ -146,13 +148,12 @@ class MainActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#22C55E"))
                 cornerRadius = 28f
             }
-            val params = LinearLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = 32
             }
-            layoutParams = params
         }
 
         activateBtn.setOnClickListener {
@@ -167,7 +168,6 @@ class MainActivity : AppCompatActivity() {
             activateBtn.isEnabled = false
             activateBtn.text = "جاري التحقق..."
 
-            // مدة الصلاحية الافتراضية 24 ساعة (استبدلها بـ expires_at القادم من السيرفر عند الربط)
             val expiresAtMs = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
             licensePrefs.save(code, expiresAtMs)
 
@@ -189,7 +189,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // 2) شاشة النجاح مع علامة صح خضراء ثم الانتقال التلقائي إلى شاشة العدّاد
     private fun showSuccessCheckScreen(license: SavedLicense) {
         stopCountdown()
         rootContainer.removeAllViews()
@@ -228,6 +227,8 @@ class MainActivity : AppCompatActivity() {
         box.addView(msg)
         rootContainer.addView(box)
 
+        triggerSuccessVibration()
+
         handler.postDelayed({
             if (!isFinishing && !isDestroyed) {
                 showActivatedScreen(license)
@@ -235,7 +236,6 @@ class MainActivity : AppCompatActivity() {
         }, 1600L)
     }
 
-    // 3) شاشة الحالة والعدّاد (تبقى محفوظة ولا تطلب الكود حتى انتهاء الصلاحية)
     private fun showActivatedScreen(license: SavedLicense) {
         stopCountdown()
         rootContainer.removeAllViews()
@@ -299,6 +299,29 @@ class MainActivity : AppCompatActivity() {
         }
         countdownRunnable = runnable
         handler.post(runnable)
+    }
+
+    private fun triggerSuccessVibration() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                manager.defaultVibrator.vibrate(
+                    VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                        VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(180L)
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun stopCountdown() {
