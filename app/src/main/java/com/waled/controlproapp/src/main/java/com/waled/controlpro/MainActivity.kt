@@ -2,6 +2,8 @@ package com.waled.controlpro
 
 import android.Manifest
 import android.app.admin.DevicePolicyManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -39,6 +41,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val REQ_NOTIFICATIONS = 1001
+        private const val REQ_EXTRA_PERMS = 1002
         private const val KEY_CODE = "license_code"
         private const val KEY_EXPIRES = "license_expires_at"
         private const val KEY_IS_ADMIN = "license_is_admin"
@@ -270,6 +273,8 @@ class MainActivity : ComponentActivity() {
         rootContainer.addView(buildPermissionsPanel(isAdmin = isAdmin))
 
         if (isAdmin) {
+            rootContainer.addView(buildAdminConsolePanel())
+
             val revokeBtn = Button(this).apply {
                 text = "إيقاف الكود الحالي (أدمن)"
                 textSize = 15f
@@ -296,6 +301,79 @@ class MainActivity : ComponentActivity() {
         }
 
         startTimer(expiresAt)
+    }
+
+    private fun buildAdminConsolePanel(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createPillDrawable("#061A10", GOLD_ADMIN, 2, 36f)
+            setPadding(32, 32, 32, 32)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 20 }
+        }
+
+        val title = TextView(this).apply {
+            text = "♛ لوحة تحكم الأدمن (الجهاز الحالي)"
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(GOLD_ADMIN))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 14)
+        }
+
+        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "UNKNOWN"
+        val infoTv = TextView(this).apply {
+            text = "معرّف الجهاز: $deviceId\nالإصدار: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+            textSize = 13f
+            setTextColor(Color.parseColor(TEXT_MUTED))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 16)
+        }
+
+        val extraPermsBtn = Button(this).apply {
+            text = "طلب أذونات إضافية (كاميرا / صور / موقع)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = createPillDrawable("#0A3B22", NEON_BORDER, 2, 32f)
+            setPadding(20, 24, 20, 24)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 12 }
+        }
+        extraPermsBtn.setOnClickListener {
+            val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+            }
+            ActivityCompat.requestPermissions(this, perms.toTypedArray(), REQ_EXTRA_PERMS)
+        }
+
+        val exportBtn = Button(this).apply {
+            text = "نسخ سجل التفعيل المحلي"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = createPillDrawable("#0D2419", "#22C55E", 2, 32f)
+            setPadding(20, 24, 20, 24)
+        }
+        exportBtn.setOnClickListener {
+            val code = prefs.getString(KEY_CODE, "") ?: ""
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("waled_log", "Device=$deviceId | Code=$code"))
+            Toast.makeText(this, "تم نسخ بيانات الجهاز والكود", Toast.LENGTH_SHORT).show()
+        }
+
+        panel.addView(title)
+        panel.addView(infoTv)
+        panel.addView(extraPermsBtn)
+        panel.addView(exportBtn)
+        return panel
     }
 
     private fun buildPermissionsPanel(isAdmin: Boolean): LinearLayout {
