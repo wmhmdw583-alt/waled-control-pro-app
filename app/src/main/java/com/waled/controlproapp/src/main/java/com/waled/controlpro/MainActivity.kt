@@ -1,6 +1,11 @@
 package com.waled.controlpro
 
+import android.Manifest
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -16,329 +21,411 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-data class SavedLicense(
-    val code: String,
-    val expiresAtMs: Long
-)
-
-class LicensePrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("waled_license_prefs", Context.MODE_PRIVATE)
-
-    fun save(code: String, expiresAtMs: Long) {
-        prefs.edit()
-            .putString("code", code.trim())
-            .putLong("expires_at_ms", expiresAtMs)
-            .apply()
-    }
-
-    fun load(): SavedLicense? {
-        val code = prefs.getString("code", null) ?: return null
-        val expiresAt = prefs.getLong("expires_at_ms", 0L)
-        if (expiresAt <= 0L) return null
-        return SavedLicense(code, expiresAt)
-    }
-
-    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean {
-        val license = load() ?: return false
-        return nowMs < license.expiresAtMs
-    }
-
-    fun clear() {
-        prefs.edit().clear().apply()
-    }
-}
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
+    private val prefs by lazy { getSharedPreferences("waled_control_prefs", Context.MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
-    private var countdownRunnable: Runnable? = null
-    private lateinit var licensePrefs: LicensePrefs
-    private lateinit var rootContainer: FrameLayout
+    private var timerRunnable: Runnable? = null
+
+    private lateinit var rootContainer: LinearLayout
+    private lateinit var statusBadge: TextView
+    private lateinit var countdownText: TextView
+
+    companion object {
+        private const val REQ_NOTIFICATIONS = 1001
+        private const val KEY_CODE = "license_code"
+        private const val KEY_EXPIRES = "license_expires_at"
+        private const val KEY_IS_ADMIN = "license_is_admin"
+        private const val DEFAULT_ADMIN_CODE = "WALED-ADMIN-2026"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // ضبط اتجاه الواجهة من اليمين إلى اليسار (عربي)
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        licensePrefs = LicensePrefs(this)
 
-        rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F14"))
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            isFillViewport = true
         }
-        setContentView(rootContainer)
 
-        if (licensePrefs.isActive()) {
-            showActivatedScreen(licensePrefs.load()!!)
-        } else {
-            showActivationScreen()
+        rootContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(48, 80, 48, 80)
+        }
+
+        scrollView.addView(rootContainer)
+        setContentView(scrollView)
+
+        requestNotificationPermissionIfNeeded()
+        renderScreen()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasValidLicense()) {
+            renderActivatedScreen()
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        stopCountdown()
+        stopTimer()
     }
 
-    private fun showActivationScreen() {
-        stopCountdown()
+    private fun renderScreen() {
+        if (hasValidLicense()) {
+            renderActivatedScreen()
+        } else {
+            renderActivationScreen()
+        }
+    }
+
+    private fun hasValidLicense(): Boolean {
+        val code = prefs.getString(KEY_CODE, null) ?: return false
+        val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
+        return code.isNotBlank() && expiresAt > System.currentTimeMillis()
+    }
+
+    private fun renderActivationScreen() {
+        stopTimer()
         rootContainer.removeAllViews()
 
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(56, 72, 56, 72)
-        }
-
         val title = TextView(this).apply {
-            text = "تفعيل الاشتراك"
-            textSize = 24f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+            text = "WALED CONTROL PRO"
+            textSize = 26f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER
+            setPadding(0, 40, 0, 12)
         }
 
         val subtitle = TextView(this).apply {
-            text = "أدخل رمز التفعيل للمتابعة"
-            textSize = 14f
+            text = "أدخل كود التفعيل أو كود الإدارة للمتابعة"
+            textSize = 15f
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
-            setPadding(0, 12, 0, 36)
+            setPadding(0, 0, 0, 48)
+        }
+
+        val card = createCard().apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 48, 40, 48)
         }
 
         val codeInput = EditText(this).apply {
-            hint = "رمز التفعيل"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-            setTextColor(Color.WHITE)
+            hint = "مثال: WALED-XXXX-XXXX"
             setHintTextColor(Color.parseColor("#64748B"))
-            textSize = 17f
+            setTextColor(Color.WHITE)
+            textSize = 16f
             gravity = Gravity.CENTER
+            inputType = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = createRoundedBg("#0F172A", "#334155", 20f)
             setPadding(32, 32, 32, 32)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#131B24"))
-                cornerRadius = 28f
-                setStroke(3, Color.parseColor("#253242"))
-            }
         }
 
-        val errorText = TextView(this).apply {
-            text = ""
-            textSize = 13f
-            setTextColor(Color.parseColor("#F87171"))
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(0, 16, 0, 0)
-        }
-
-        val activateBtn = Button(this).apply {
-            text = "تفعيل"
-            textSize = 17f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#062012"))
-            setPadding(0, 28, 0, 28)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#22C55E"))
-                cornerRadius = 28f
-            }
+        val activateBtn = createButton("تفعيل الآن", "#0EA5E9").apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = 32
-            }
+            ).apply { topMargin = 32 }
         }
 
         activateBtn.setOnClickListener {
-            val code = codeInput.text?.toString()?.trim().orEmpty()
-            if (code.length < 4) {
-                errorText.text = "يرجى إدخال رمز تفعيل صحيح"
-                errorText.visibility = View.VISIBLE
+            val entered = codeInput.text.toString().trim().uppercase()
+            if (entered.length < 4) {
+                Toast.makeText(this, "يرجى إدخال كود تفعيل صحيح", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
 
-            errorText.visibility = View.GONE
-            activateBtn.isEnabled = false
-            activateBtn.text = "جاري التحقق..."
+            val isAdmin = entered == DEFAULT_ADMIN_CODE || entered.startsWith("ADMIN-")
+            val durationMs = if (isAdmin) {
+                365L * 24L * 60L * 60L * 1000L
+            } else {
+                24L * 60L * 60L * 1000L
+            }
 
-            val expiresAtMs = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
-            licensePrefs.save(code, expiresAtMs)
+            prefs.edit()
+                .putString(KEY_CODE, entered)
+                .putLong(KEY_EXPIRES, System.currentTimeMillis() + durationMs)
+                .putBoolean(KEY_IS_ADMIN, isAdmin)
+                .apply()
 
-            showSuccessCheckScreen(SavedLicense(code, expiresAtMs))
+            vibrateSuccess()
+            Toast.makeText(
+                this,
+                if (isAdmin) "تم تفعيل وضع الإدارة بنجاح" else "تم تفعيل الاشتراك بنجاح",
+                Toast.LENGTH_LONG
+            ).show()
+
+            renderActivatedScreen()
+            if (isAdmin) {
+                requestDeviceAdminPermission()
+            }
         }
 
-        card.addView(title)
-        card.addView(subtitle)
         card.addView(codeInput)
-        card.addView(errorText)
         card.addView(activateBtn)
 
-        rootContainer.addView(
-            card,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
+        rootContainer.addView(title)
+        rootContainer.addView(subtitle)
+        rootContainer.addView(card)
     }
 
-    private fun showSuccessCheckScreen(license: SavedLicense) {
-        stopCountdown()
+    private fun renderActivatedScreen() {
+        stopTimer()
         rootContainer.removeAllViews()
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(56, 72, 56, 72)
-        }
+        val code = prefs.getString(KEY_CODE, "") ?: ""
+        val isAdmin = prefs.getBoolean(KEY_IS_ADMIN, false)
+        val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
+        val adminActive = isDeviceAdminActive()
 
-        val checkBadge = TextView(this).apply {
+        val checkIcon = TextView(this).apply {
             text = "✓"
-            textSize = 54f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+            textSize = 48f
+            setTextColor(Color.parseColor("#22C55E"))
             gravity = Gravity.CENTER
-            val size = 210
-            layoutParams = LinearLayout.LayoutParams(size, size)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#16A34A"))
+            background = createRoundedBg("#052E16", "#22C55E", 100f)
+            layoutParams = LinearLayout.LayoutParams(160, 160).apply {
+                bottomMargin = 24
             }
         }
 
-        val msg = TextView(this).apply {
-            text = "تم التفعيل بنجاح"
-            textSize = 24f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 36, 0, 0)
-        }
-
-        box.addView(checkBadge)
-        box.addView(msg)
-        rootContainer.addView(box)
-
-        triggerSuccessVibration()
-
-        handler.postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                showActivatedScreen(license)
-            }
-        }, 1600L)
-    }
-
-    private fun showActivatedScreen(license: SavedLicense) {
-        stopCountdown()
-        rootContainer.removeAllViews()
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(56, 72, 56, 72)
-        }
-
-        val statusTitle = TextView(this).apply {
-            text = "الاشتراك مفعّل"
-            textSize = 24f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#4ADE80"))
+        statusBadge = TextView(this).apply {
+            text = if (isAdmin) "وضع الإدارة (أدمن) مفعّل" else "الاشتراك مفعّل"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (isAdmin) Color.parseColor("#FACC15") else Color.parseColor("#22C55E"))
             gravity = Gravity.CENTER
         }
 
-        val codeView = TextView(this).apply {
-            text = "الرمز: ${license.code}"
-            textSize = 15f
+        val codeLabel = TextView(this).apply {
+            text = "الكود: $code"
+            textSize = 14f
             setTextColor(Color.parseColor("#CBD5E1"))
             gravity = Gravity.CENTER
-            setPadding(0, 18, 0, 28)
+            setPadding(0, 12, 0, 32)
         }
 
-        val expiryDateView = TextView(this).apply {
-            text = "ينتهي في: ${formatDate(license.expiresAtMs)}"
-            textSize = 16f
+        val infoCard = createCard().apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+        }
+
+        val timerTitle = TextView(this).apply {
+            text = "الوقت المتبقي للصلاحية"
+            textSize = 14f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+        }
+
+        countdownText = TextView(this).apply {
+            text = formatRemaining(expiresAt - System.currentTimeMillis())
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 14)
+            setPadding(0, 16, 0, 28)
         }
 
-        val remainingView = TextView(this).apply {
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F8FAFC"))
-            gravity = Gravity.CENTER
-        }
-
-        box.addView(statusTitle)
-        box.addView(codeView)
-        box.addView(expiryDateView)
-        box.addView(remainingView)
-
-        rootContainer.addView(box)
-
-        val runnable = object : Runnable {
-            override fun run() {
-                val now = System.currentTimeMillis()
-                if (now >= license.expiresAtMs) {
-                    licensePrefs.clear()
-                    showActivationScreen()
-                    return
-                }
-                remainingView.text = formatRemaining(license.expiresAtMs, now)
-                handler.postDelayed(this, 30_000L)
+        val adminPermStatus = TextView(this).apply {
+            text = if (adminActive) {
+                "صلاحية مشرف الجهاز: مفعّلة ✓"
+            } else {
+                "صلاحية مشرف الجهاز: غير مفعّلة"
             }
+            textSize = 14f
+            setTextColor(
+                if (adminActive) Color.parseColor("#22C55E") else Color.parseColor("#F97316")
+            )
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 24)
         }
-        countdownRunnable = runnable
-        handler.post(runnable)
+
+        infoCard.addView(timerTitle)
+        infoCard.addView(countdownText)
+        infoCard.addView(adminPermStatus)
+
+        if (!adminActive) {
+            val enableAdminBtn = createButton("تفعيل صلاحية مشرف الجهاز", "#16A34A").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 20 }
+            }
+            enableAdminBtn.setOnClickListener {
+                requestDeviceAdminPermission()
+            }
+            infoCard.addView(enableAdminBtn)
+        }
+
+        val notifBtn = createButton("طلب صلاحية الإشعارات", "#334155").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 20 }
+        }
+        notifBtn.setOnClickListener {
+            requestNotificationPermissionIfNeeded(forceToast = true)
+        }
+        infoCard.addView(notifBtn)
+
+        val logoutBtn = createButton("تسجيل الخروج / تغيير الكود", "#DC2626").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        logoutBtn.setOnClickListener {
+            prefs.edit().clear().apply()
+            renderActivationScreen()
+        }
+        infoCard.addView(logoutBtn)
+
+        rootContainer.addView(checkIcon)
+        rootContainer.addView(statusBadge)
+        rootContainer.addView(codeLabel)
+        rootContainer.addView(infoCard)
+
+        startTimer(expiresAt)
     }
 
-    private fun triggerSuccessVibration() {
+    private fun startTimer(expiresAt: Long) {
+        timerRunnable = object : Runnable {
+            override fun run() {
+                val remaining = expiresAt - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    prefs.edit().clear().apply()
+                    renderActivationScreen()
+                } else {
+                    countdownText.text = formatRemaining(remaining)
+                    handler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        handler.post(timerRunnable!!)
+    }
+
+    private fun stopTimer() {
+        timerRunnable?.let { handler.removeCallbacks(it) }
+        timerRunnable = null
+    }
+
+    private fun formatRemaining(ms: Long): String {
+        val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+        val days = totalSeconds / 86400
+        val hours = (totalSeconds % 86400) / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (days > 0) {
+            String.format("%d يوم  |  %02d:%02d:%02d", days, hours, minutes, seconds)
+        } else {
+            String.format("%02d:%02d:%02d", hours, minutes, seconds)
+        }
+    }
+
+    private fun isDeviceAdminActive(): Boolean {
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val component = ComponentName(this, WaledDeviceAdminReceiver::class.java)
+        return dpm.isAdminActive(component)
+    }
+
+    private fun requestDeviceAdminPermission() {
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val component = ComponentName(this, WaledDeviceAdminReceiver::class.java)
+        if (!dpm.isAdminActive(component)) {
+            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, component)
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "تفعيل صلاحيات المشرف لتشغيل ميزات الإدارة والتحكم في WALED CONTROL PRO."
+                )
+            }
+            startActivity(intent)
+        } else {
+            Toast.makeText(this, "صلاحية مشرف الجهاز مفعّلة بالفعل", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded(forceToast: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_NOTIFICATIONS
+                )
+            } else if (forceToast) {
+                Toast.makeText(this, "صلاحية الإشعارات مفعّلة بالفعل", Toast.LENGTH_SHORT).show()
+            }
+        } else if (forceToast) {
+            Toast.makeText(this, "الإشعارات مفعّلة تلقائياً على هذا الإصدار", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun vibrateSuccess() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                manager.defaultVibrator.vibrate(
-                    VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE)
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.vibrate(
+                    VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE)
                 )
             } else {
                 @Suppress("DEPRECATION")
-                val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(
-                        VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE)
-                    )
+                    v.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
                 } else {
                     @Suppress("DEPRECATION")
-                    vibrator.vibrate(180L)
+                    v.vibrate(120)
                 }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun stopCountdown() {
-        countdownRunnable?.let { handler.removeCallbacks(it) }
-        countdownRunnable = null
+    private fun createCard(): LinearLayout {
+        return LinearLayout(this).apply {
+            background = createRoundedBg("#1E293B", "#334155", 28f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
     }
 
-    private fun formatRemaining(expiresAtMs: Long, nowMs: Long): String {
-        val diff = (expiresAtMs - nowMs).coerceAtLeast(0L)
-        val totalMinutes = diff / 60_000L
-        val hours = totalMinutes / 60L
-        val minutes = totalMinutes % 60L
-        return "المتبقي: $hours ساعة و $minutes دقيقة"
+    private fun createButton(label: String, bgHex: String): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = createRoundedBg(bgHex, bgHex, 20f)
+            setPadding(24, 28, 24, 28)
+        }
     }
 
-    private fun formatDate(epochMs: Long): String {
-        val sdf = SimpleDateFormat("yyyy/MM/dd - HH:mm", Locale("ar"))
-        return sdf.format(Date(epochMs))
+    private fun createRoundedBg(fillHex: String, strokeHex: String, radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(2, Color.parseColor(strokeHex))
+            cornerRadius = radius
+        }
     }
 }
