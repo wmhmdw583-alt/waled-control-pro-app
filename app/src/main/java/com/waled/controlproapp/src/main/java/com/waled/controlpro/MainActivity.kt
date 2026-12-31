@@ -46,7 +46,6 @@ class MainActivity : ComponentActivity() {
         private const val DEFAULT_ADMIN_CODE = "WALED-ADMIN-2026"
 
         private const val BG_DARK = "#030A06"
-        private const val NEON_GREEN = "#10F57A"
         private const val NEON_DARK = "#062B17"
         private const val NEON_BORDER = "#18FF85"
         private const val GOLD_ADMIN = "#FACC15"
@@ -151,7 +150,8 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             textSize = 17f
             gravity = Gravity.CENTER
-            singleLine = true
+            setSingleLine(true)
+            maxLines = 1
             inputType = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = createPillDrawable(NEON_DARK, NEON_BORDER, 4, 90f)
             setPadding(44, 34, 44, 34)
