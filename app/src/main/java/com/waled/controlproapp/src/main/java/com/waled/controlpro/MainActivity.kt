@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -23,11 +24,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.ComponentActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
     private val prefs by lazy { getSharedPreferences("waled_control_prefs", Context.MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
@@ -93,8 +94,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasValidLicense(): Boolean {
-        val revoked = prefs.getBoolean(KEY_REVOKED_BY_ADMIN, false)
-        if (revoked) return false
+        if (prefs.getBoolean(KEY_REVOKED_BY_ADMIN, false)) return false
         val code = prefs.getString(KEY_CODE, null) ?: return false
         val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
         return code.isNotBlank() && expiresAt > System.currentTimeMillis()
@@ -114,22 +114,16 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = 28 }
         }
 
-        val crownImage = ImageView(this).apply {
-            val resId = resources.getIdentifier("bg_neon_crown", "drawable", packageName)
-            if (resId != 0) {
+        val resId = resources.getIdentifier("bg_neon_crown", "drawable", packageName)
+        if (resId != 0) {
+            val crownImage = ImageView(this).apply {
                 setImageResource(resId)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.MATCH_PARENT
                 )
-            } else {
-                visibility = View.GONE
             }
-        }
-
-        val resId = resources.getIdentifier("bg_neon_crown", "drawable", packageName)
-        if (resId != 0) {
             heroBox.setPadding(0, 0, 0, 0)
             heroBox.addView(crownImage)
         } else {
@@ -335,7 +329,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 14)
         }
 
-        // زر تفعيل المشرف يبقى ظاهراً دائماً ولا يختفي بعد التفعيل
         val adminBtn = Button(this).apply {
             text = if (adminActive) "إدارة / مراجعة صلاحية المشرف" else "تفعيل صلاحية مشرف الجهاز"
             textSize = 15f
@@ -438,9 +431,8 @@ class MainActivity : AppCompatActivity() {
             }
             startActivity(intent)
         } else {
-            val intent = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)
             try {
-                startActivity(intent)
+                startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
             } catch (_: Exception) {
                 Toast.makeText(this, "صلاحية مشرف الجهاز مفعّلة", Toast.LENGTH_SHORT).show()
             }
