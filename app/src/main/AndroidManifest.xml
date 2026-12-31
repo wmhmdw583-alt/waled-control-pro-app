@@ -1,21 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- الشبكة والاتصال بالسيرفر -->
+    <!-- الشبكة والاتصال -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- اهتزاز التفعيل والتنبيهات -->
+    <!-- الاهتزاز، الإشعارات، والإيقاظ -->
     <uses-permission android:name="android.permission.VIBRATE" />
-
-    <!-- إشعارات الحالة وإيقاظ الجهاز عند الحاجة -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- إعادة التحقق بعد إقلاع الجهاز (يُفعّل ربطه مع المستقبل بعد جاهزية الكلاس) -->
+    <!-- الإقلاع -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- توافقية أوسع مع الأجهزة -->
     <uses-feature
         android:name="android.hardware.telephony"
         android:required="false" />
@@ -39,7 +36,6 @@
             </intent-filter>
         </activity>
 
-        <!-- مستقبل صلاحيات المشرف (Device Admin) -->
         <receiver
             android:name=".WaledDeviceAdminReceiver"
             android:exported="true"
