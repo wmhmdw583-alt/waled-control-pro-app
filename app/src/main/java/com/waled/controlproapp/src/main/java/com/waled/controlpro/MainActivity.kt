@@ -14,6 +14,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -72,6 +74,7 @@ class MainActivity : ComponentActivity() {
     private var timerRunnable: Runnable? = null
     private var activeRingtone: Ringtone? = null
     private var splashShownThisSession = false
+    private var torchEnabled = false
 
     private var currentScreen = ScreenMode.ACTIVATION
     private var selectedCodeKey: String? = null
@@ -192,6 +195,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         stopTimer()
         stopLocalAlert()
+        setLocalTorch(false)
         handler.removeCallbacksAndMessages(null)
     }
 
@@ -357,6 +361,15 @@ class MainActivity : ComponentActivity() {
         return devObj?.optBoolean("blocked", false) == true
     }
 
+    private fun clearLocalLicenseSession() {
+        prefs.edit()
+            .putBoolean(KEY_REVOKED, true)
+            .remove(KEY_CODE)
+            .remove(KEY_EXPIRES)
+            .putBoolean(KEY_IS_ADMIN, false)
+            .apply()
+    }
+
     private fun renderScreen() {
         if (isCurrentDeviceBlocked()) {
             currentScreen = ScreenMode.BLOCKED
@@ -391,16 +404,38 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hasValidLicense(): Boolean {
-        if (isCurrentDeviceBlocked()) return false
+        if (isCurrentDeviceBlocked()) {
+            clearLocalLicenseSession()
+            return false
+        }
         if (prefs.getBoolean(KEY_REVOKED, false)) return false
         val code = prefs.getString(KEY_CODE, null) ?: return false
         val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
-        if (code.isBlank() || expiresAt <= System.currentTimeMillis()) return false
+        if (code.isBlank() || expiresAt <= System.currentTimeMillis()) {
+            clearLocalLicenseSession()
+            return false
+        }
 
         val codes = getCodesMap()
-        if (codes.has(code)) {
-            val obj = codes.optJSONObject(code)
-            if (obj != null && !obj.optBoolean("active", true)) return false
+        if (!codes.has(code)) {
+            clearLocalLicenseSession()
+            return false
+        }
+        val obj = codes.optJSONObject(code) ?: run {
+            clearLocalLicenseSession()
+            return false
+        }
+        if (!obj.optBoolean("active", true)) {
+            clearLocalLicenseSession()
+            return false
+        }
+        val serverExp = obj.optLong("expires_at", expiresAt)
+        if (serverExp <= System.currentTimeMillis()) {
+            clearLocalLicenseSession()
+            return false
+        }
+        if (serverExp != expiresAt) {
+            prefs.edit().putLong(KEY_EXPIRES, serverExp).apply()
         }
         return true
     }
@@ -467,14 +502,18 @@ class MainActivity : ComponentActivity() {
 
             val codes = getCodesMap()
             val entryObj = codes.optJSONObject(entered)
-            if (entryObj != null && !entryObj.optBoolean("active", true)) {
+            if (entryObj == null) {
+                Toast.makeText(this, "هذا الكود غير موجود أو تم حذفه", Toast.LENGTH_LONG).show()
+                return@actionButton
+            }
+            if (!entryObj.optBoolean("active", true)) {
                 Toast.makeText(this, "هذا الكود موقوف من الإدارة", Toast.LENGTH_LONG).show()
                 return@actionButton
             }
 
             val isAdmin = entered == DEFAULT_ADMIN_CODE ||
                 entered.startsWith("ADMIN-") ||
-                entryObj?.optString("type") == "admin"
+                entryObj.optString("type") == "admin"
 
             if (!isAdmin && !hasAllRequiredPermissionsForUser()) {
                 Toast.makeText(
@@ -486,13 +525,15 @@ class MainActivity : ComponentActivity() {
                 return@actionButton
             }
 
-            val storedExp = entryObj?.optLong("expires_at", 0L) ?: 0L
-            val durationMs = if (isAdmin) 365L * 86_400_000L else 30L * 86_400_000L
-            val expiresAt = if (storedExp > System.currentTimeMillis()) storedExp else System.currentTimeMillis() + durationMs
+            val storedExp = entryObj.optLong("expires_at", 0L)
+            if (storedExp <= System.currentTimeMillis()) {
+                Toast.makeText(this, "انتهت صلاحية هذا الكود", Toast.LENGTH_LONG).show()
+                return@actionButton
+            }
 
             prefs.edit()
                 .putString(KEY_CODE, entered)
-                .putLong(KEY_EXPIRES, expiresAt)
+                .putLong(KEY_EXPIRES, storedExp)
                 .putBoolean(KEY_IS_ADMIN, isAdmin)
                 .putBoolean(KEY_REVOKED, false)
                 .apply()
@@ -575,7 +616,7 @@ class MainActivity : ComponentActivity() {
             rootContainer.addView(buildAdminConsole())
             rootContainer.addView(actionButton("إيقاف الكود الحالي (أدمن)", "#4A1010", "#EF4444") {
                 stopLocalAlert()
-                prefs.edit().putBoolean(KEY_REVOKED, true).remove(KEY_CODE).remove(KEY_EXPIRES).putBoolean(KEY_IS_ADMIN, false).apply()
+                clearLocalLicenseSession()
                 currentScreen = ScreenMode.ACTIVATION
                 renderScreen()
             }.apply {
@@ -717,6 +758,11 @@ class MainActivity : ComponentActivity() {
             currentScreen = ScreenMode.DEVICES_LIST
             renderScreen()
         }
+        addBtn(if (torchEnabled) "🔦 إيقاف فلاش الجهاز الحالي" else "🔦 تشغيل فلاش الجهاز الحالي", "#132A4A", "#38BDF8") {
+            torchEnabled = !torchEnabled
+            setLocalTorch(torchEnabled)
+            renderScreen()
+        }
         addBtn("📤 تصدير JSON للبوت (نسخ)", "#062B17", GOLD_ADMIN) {
             val exportObj = JSONObject()
                 .put("codes", getCodesMap())
@@ -830,12 +876,18 @@ class MainActivity : ComponentActivity() {
             obj.put("active", !active)
             codes.put(key, obj)
             saveCodesMap(codes)
+            if (!obj.optBoolean("active", true) && prefs.getString(KEY_CODE, "") == key) {
+                clearLocalLicenseSession()
+            }
             renderCodeDetailScreen()
         }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
 
         rootContainer.addView(actionButton("🗑️ حذف الكود", "#4A1010", "#EF4444") {
             codes.remove(key)
             saveCodesMap(codes)
+            if (prefs.getString(KEY_CODE, "") == key) {
+                clearLocalLicenseSession()
+            }
             currentScreen = ScreenMode.CODES_LIST
             renderScreen()
         }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 16 } })
@@ -916,21 +968,24 @@ class MainActivity : ComponentActivity() {
             obj.put("blocked", !blocked)
             devices.put(devId, obj)
             saveDevicesMap(devices)
-            renderDeviceDetailScreen()
+            if (isCurrent && !blocked) {
+                clearLocalLicenseSession()
+                currentScreen = ScreenMode.BLOCKED
+                renderScreen()
+            } else {
+                renderDeviceDetailScreen()
+            }
         }
         addDevBtn("🔊 تنبيه صوتي + اهتزاز (الجهاز الحالي)", "#132A4A", "#38BDF8") {
-            if (!isCurrent) Toast.makeText(this, "التنبيه المباشر يعمل على الجهاز الحالي فقط بدون خادم", Toast.LENGTH_LONG).show()
+            if (!isCurrent) Toast.makeText(this, "التنبيه المباشر يعمل على الجهاز الحالي فقط بدون سيرفر", Toast.LENGTH_LONG).show()
             startLocalAlert(withSound = true)
         }
         addDevBtn("📳 اهتزاز فقط (الجهاز الحالي)", "#132A4A", "#38BDF8") {
-            if (!isCurrent) Toast.makeText(this, "الاهتزاز المباشر يعمل على الجهاز الحالي فقط بدون خادم", Toast.LENGTH_LONG).show()
+            if (!isCurrent) Toast.makeText(this, "الاهتزاز المباشر يعمل على الجهاز الحالي فقط بدون سيرفر", Toast.LENGTH_LONG).show()
             startLocalAlert(withSound = false)
         }
         addDevBtn("⏹️ إيقاف التنبيه فوراً", "#4A1010", "#EF4444") {
             stopLocalAlert()
-        }
-        addDevBtn("🖼️ فتح معرض الصور المحلي", "#0A3B22", NEON_BORDER) {
-            startActivity(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
         }
         addDevBtn("📂 فحص ملفات التطبيق المحلية", "#0A3B22", NEON_BORDER) {
             val names = filesDir.list()?.joinToString(", ").orEmpty()
@@ -994,9 +1049,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!batteryIgnoring) {
             panel.addView(actionButton("إيقاف موفر البطارية للتطبيق", "#0D2419", GOLD_ADMIN) {
-                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                })
+                openBatteryOptimizationSettingsSafe()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = 12
@@ -1018,6 +1071,34 @@ class MainActivity : ComponentActivity() {
             })
         }
         return panel
+    }
+
+    private fun openBatteryOptimizationSettingsSafe() {
+        val primary = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        try {
+            startActivity(primary)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "افتح إعدادات البطارية يدوياً من النظام", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun setLocalTorch(enabled: Boolean) {
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return
+            cm.setTorchMode(cameraId, enabled)
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر التحكم بالفلاش على هذا الجهاز", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun actionButton(text: String, bgHex: String, strokeHex: String, onClick: () -> Unit): Button =
