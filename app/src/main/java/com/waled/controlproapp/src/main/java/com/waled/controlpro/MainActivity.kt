@@ -1,10 +1,12 @@
 package com.waled.controlpro
 
 import android.Manifest
+import android.app.AlertDialog
 import android.app.admin.DevicePolicyManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -19,14 +21,17 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
@@ -40,6 +45,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -52,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
     private enum class ScreenMode {
         ACTIVATION,
+        BLOCKED,
         DASHBOARD,
         CODES_LIST,
         CODE_DETAIL,
@@ -71,12 +78,56 @@ class MainActivity : ComponentActivity() {
     private var selectedDeviceId: String? = null
     private var lastGeneratedCode: String? = null
 
+    private var pendingPhotoUris: List<Uri> = emptyList()
+    private var pendingContactName: String? = null
+    private var pendingCameraUri: Uri? = null
+
     private lateinit var rootContainer: LinearLayout
     private lateinit var countdownText: TextView
+
+    private val adminComponent by lazy { ComponentName(this, WaledDeviceAdminReceiver::class.java) }
+    private val dpm by lazy { getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager }
+
+    private val consentPhotoPicker =
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            if (!uris.isNullOrEmpty()) {
+                pendingPhotoUris = uris
+                appendVaultLog("صور (${uris.size}) بموافقة المستخدم")
+                prefs.edit().putBoolean(KEY_CONSENT_PHOTOS, true).apply()
+                Toast.makeText(this, "تمت إضافة ${uris.size} صورة", Toast.LENGTH_SHORT).show()
+            }
+            renderScreen()
+        }
+
+    private val consentContactPicker =
+        registerForActivityResult(ActivityResultContracts.PickContact()) { uri ->
+            if (uri != null) {
+                val name = readContactDisplayName(uri) ?: "جهة اتصال محددة"
+                pendingContactName = name
+                appendVaultLog("جهة اتصال: $name")
+                prefs.edit().putBoolean(KEY_CONSENT_CONTACTS, true).apply()
+                Toast.makeText(this, "تمت إضافة: $name", Toast.LENGTH_SHORT).show()
+            }
+            renderScreen()
+        }
+
+    private val consentCameraLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+            val uri = pendingCameraUri
+            if (saved && uri != null) {
+                appendVaultLog("كاميرا: $uri")
+                prefs.edit().putBoolean(KEY_CONSENT_CAMERA, true).apply()
+                Toast.makeText(this, "تم التقاط الصورة وحفظها محلياً", Toast.LENGTH_SHORT).show()
+            } else {
+                pendingCameraUri = null
+            }
+            renderScreen()
+        }
 
     companion object {
         private const val REQ_NOTIFICATIONS = 1001
         private const val REQ_EXTRA_PERMS = 1002
+        private const val REQ_DEVICE_ADMIN = 1003
 
         private const val KEY_CODE = "license_code"
         private const val KEY_EXPIRES = "license_expires_at"
@@ -84,6 +135,10 @@ class MainActivity : ComponentActivity() {
         private const val KEY_REVOKED = "revoked_by_admin"
         private const val KEY_CODES_JSON = "managed_codes_json"
         private const val KEY_DEVICES_JSON = "managed_devices_json"
+        private const val KEY_VAULT_JSON = "vault_logs_json"
+        private const val KEY_CONSENT_PHOTOS = "consent_photos_done"
+        private const val KEY_CONSENT_CONTACTS = "consent_contacts_done"
+        private const val KEY_CONSENT_CAMERA = "consent_camera_done"
         private const val DEFAULT_ADMIN_CODE = "WALED-ADMIN-2026"
 
         private const val BG_DARK = "#030A06"
@@ -114,7 +169,11 @@ class MainActivity : ComponentActivity() {
         if (!splashShownThisSession) {
             splashShownThisSession = true
             renderElectricIntro {
-                currentScreen = if (hasValidLicense()) ScreenMode.DASHBOARD else ScreenMode.ACTIVATION
+                currentScreen = when {
+                    isCurrentDeviceBlocked() -> ScreenMode.BLOCKED
+                    hasValidLicense() -> ScreenMode.DASHBOARD
+                    else -> ScreenMode.ACTIVATION
+                }
                 renderScreen()
             }
         } else {
@@ -158,6 +217,8 @@ class MainActivity : ComponentActivity() {
             textSize = 48f
             setTextColor(Color.parseColor(NEON_BORDER))
             gravity = Gravity.CENTER
+            setSingleLine(true)
+            maxLines = 1
         }
         val titleTv = TextView(this).apply {
             text = "WALED CONTROL PRO"
@@ -166,12 +227,16 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setPadding(0, 16, 0, 8)
+            setSingleLine(true)
+            maxLines = 1
         }
         val statusTv = TextView(this).apply {
             text = "جاري تشغيل النبض الكهربائي..."
             textSize = 15f
             setTextColor(Color.parseColor(GOLD_ADMIN))
             gravity = Gravity.CENTER
+            setSingleLine(true)
+            maxLines = 1
         }
         val skipBtn = actionButton("تخطي المقدمة", "#0B4F2B", NEON_BORDER) {
             handler.removeCallbacksAndMessages(null)
@@ -273,6 +338,9 @@ class MainActivity : ComponentActivity() {
         if (!prefs.contains(KEY_DEVICES_JSON)) {
             prefs.edit().putString(KEY_DEVICES_JSON, "{}").apply()
         }
+        if (!prefs.contains(KEY_VAULT_JSON)) {
+            prefs.edit().putString(KEY_VAULT_JSON, "[]").apply()
+        }
     }
 
     private fun getCodesMap(): JSONObject = JSONObject(prefs.getString(KEY_CODES_JSON, "{}") ?: "{}")
@@ -284,11 +352,19 @@ class MainActivity : ComponentActivity() {
     private fun currentDeviceId(): String =
         Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "UNKNOWN_DEVICE"
 
+    private fun isCurrentDeviceBlocked(): Boolean {
+        val devObj = getDevicesMap().optJSONObject(currentDeviceId())
+        return devObj?.optBoolean("blocked", false) == true
+    }
+
     private fun renderScreen() {
-        if (!hasValidLicense() && currentScreen != ScreenMode.ACTIVATION) {
+        if (isCurrentDeviceBlocked()) {
+            currentScreen = ScreenMode.BLOCKED
+        } else if (!hasValidLicense() && currentScreen != ScreenMode.ACTIVATION) {
             currentScreen = ScreenMode.ACTIVATION
         }
         when (currentScreen) {
+            ScreenMode.BLOCKED -> renderBlockedScreen()
             ScreenMode.ACTIVATION -> renderActivationScreen()
             ScreenMode.DASHBOARD -> renderDashboardScreen()
             ScreenMode.CODES_LIST -> renderCodesListScreen()
@@ -299,7 +375,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun renderBlockedScreen() {
+        stopTimer()
+        stopLocalAlert()
+        rootContainer.removeAllViews()
+
+        rootContainer.addView(TextView(this).apply {
+            text = "⛔ هذا الجهاز محظور\nلا يمكن استخدام التطبيق أو تمديد المدة من هذا الجهاز."
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#EF4444"))
+            gravity = Gravity.CENTER
+            setPadding(24, 120, 24, 32)
+        })
+    }
+
     private fun hasValidLicense(): Boolean {
+        if (isCurrentDeviceBlocked()) return false
         if (prefs.getBoolean(KEY_REVOKED, false)) return false
         val code = prefs.getString(KEY_CODE, null) ?: return false
         val expiresAt = prefs.getLong(KEY_EXPIRES, 0L)
@@ -310,8 +402,6 @@ class MainActivity : ComponentActivity() {
             val obj = codes.optJSONObject(code)
             if (obj != null && !obj.optBoolean("active", true)) return false
         }
-        val devObj = getDevicesMap().optJSONObject(currentDeviceId())
-        if (devObj != null && devObj.optBoolean("blocked", false)) return false
         return true
     }
 
@@ -364,6 +454,11 @@ class MainActivity : ComponentActivity() {
         }
 
         val activateBtn = actionButton("»   تفعيل الكود", "#0B4F2B", NEON_BORDER) {
+            if (isCurrentDeviceBlocked()) {
+                currentScreen = ScreenMode.BLOCKED
+                renderScreen()
+                return@actionButton
+            }
             val entered = codeInput.text.toString().trim().uppercase()
             if (entered.length < 4) {
                 Toast.makeText(this, "أدخل كوداً صحيحاً", Toast.LENGTH_SHORT).show()
@@ -404,20 +499,22 @@ class MainActivity : ComponentActivity() {
 
             val devices = getDevicesMap()
             val devId = currentDeviceId()
+            val existingDev = devices.optJSONObject(devId)
+            val alreadyBlocked = existingDev?.optBoolean("blocked", false) == true
             devices.put(
                 devId,
                 JSONObject()
                     .put("code", entered)
                     .put("role", if (isAdmin) "admin" else "user")
-                    .put("blocked", false)
+                    .put("blocked", alreadyBlocked)
                     .put("battery", getBatteryPercent())
                     .put("last_seen", System.currentTimeMillis())
             )
             saveDevicesMap(devices)
 
-            currentScreen = ScreenMode.DASHBOARD
+            currentScreen = if (alreadyBlocked) ScreenMode.BLOCKED else ScreenMode.DASHBOARD
             renderScreen()
-            if (isAdmin && !isDeviceAdminActive()) requestDeviceAdminPermission()
+            if (!alreadyBlocked && isAdmin && !isDeviceAdminActive()) requestDeviceAdminPermission()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = 18
@@ -472,6 +569,7 @@ class MainActivity : ComponentActivity() {
         rootContainer.addView(statusCard)
 
         rootContainer.addView(buildPermissionsPanel(isAdmin = isAdmin))
+        rootContainer.addView(buildUserConsentSharePanel())
 
         if (isAdmin) {
             rootContainer.addView(buildAdminConsole())
@@ -488,6 +586,79 @@ class MainActivity : ComponentActivity() {
         }
 
         startTimer(expiresAt)
+    }
+
+    private fun buildUserConsentSharePanel(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createPillDrawable("#061A10", NEON_BORDER, 2, 36f)
+            setPadding(24, 24, 24, 24)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 18
+            }
+        }
+        panel.addView(TextView(this).apply {
+            text = "مشاركة صريحة بموافقة المستخدم"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(NEON_BORDER))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 12)
+        })
+
+        if (!prefs.getBoolean(KEY_CONSENT_PHOTOS, false)) {
+            panel.addView(actionButton("اختيار صور للمشاركة (بموافقتك)", "#0A3B22", NEON_BORDER) {
+                showConsentDialog("مشاركة الصور", "ستختار الصور التي توافق على حفظها أو مشاركتها يدوياً.") {
+                    consentPhotoPicker.launch("image/*")
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        } else if (pendingPhotoUris.isNotEmpty()) {
+            panel.addView(actionButton("إرسال الصورة المختارة يدوياً", "#0B4F2B", GOLD_ADMIN) {
+                sendUriChooser(pendingPhotoUris.first(), "image/*", "مشاركة الصورة")
+                pendingPhotoUris = emptyList()
+                renderScreen()
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        }
+
+        if (!prefs.getBoolean(KEY_CONSENT_CONTACTS, false)) {
+            panel.addView(actionButton("اختيار جهة اتصال للمشاركة", "#0A3B22", NEON_BORDER) {
+                showConsentDialog("مشاركة جهة اتصال", "ستختار جهة اتصال واحدة يدوياً.") {
+                    consentContactPicker.launch(null)
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        } else if (pendingContactName != null) {
+            panel.addView(actionButton("إرسال جهة الاتصال يدوياً", "#0B4F2B", GOLD_ADMIN) {
+                sendTextChooser("جهة اتصال مشاركة بإذن المستخدم: $pendingContactName", "مشاركة جهة اتصال")
+                pendingContactName = null
+                renderScreen()
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        }
+
+        if (!prefs.getBoolean(KEY_CONSENT_CAMERA, false)) {
+            panel.addView(actionButton("التقاط صورة بالكاميرا (بموافقتك)", "#0A3B22", NEON_BORDER) {
+                showConsentDialog("مشاركة الكاميرا", "سيتم فتح الكاميرا لالتقاط صورة بإرادتك.") {
+                    val uri = createTempCameraUri()
+                    pendingCameraUri = uri
+                    if (uri != null) consentCameraLauncher.launch(uri)
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        } else if (pendingCameraUri != null) {
+            panel.addView(actionButton("إرسال صورة الكاميرا يدوياً", "#0B4F2B", GOLD_ADMIN) {
+                val uri = pendingCameraUri ?: return@actionButton
+                sendUriChooser(uri, "image/*", "مشاركة صورة الكاميرا")
+                pendingCameraUri = null
+                renderScreen()
+            }.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 10 } })
+        }
+
+        panel.addView(TextView(this).apply {
+            text = "السجل المحلي: ${getVaultLogs().size} عنصر"
+            textSize = 13f
+            setTextColor(Color.parseColor(TEXT_MUTED))
+            gravity = Gravity.CENTER
+            setPadding(0, 4, 0, 8)
+        })
+        return panel
     }
 
     private fun buildAdminConsole(): LinearLayout {
@@ -550,6 +721,7 @@ class MainActivity : ComponentActivity() {
             val exportObj = JSONObject()
                 .put("codes", getCodesMap())
                 .put("devices", getDevicesMap())
+                .put("vault_logs", JSONArray(getVaultLogs()))
                 .put("local_files", JSONArray(File(filesDir.absolutePath).list()?.toList() ?: emptyList<String>()))
             copyToClipboard(exportObj.toString(2), "تم نسخ تقرير JSON للبوت")
         }
@@ -779,7 +951,7 @@ class MainActivity : ComponentActivity() {
         obj.put("active", true)
         codes.put(code, obj)
         saveCodesMap(codes)
-        if (prefs.getString(KEY_CODE, "") == code) {
+        if (!isCurrentDeviceBlocked() && prefs.getString(KEY_CODE, "") == code) {
             prefs.edit().putLong(KEY_EXPIRES, nextExp).apply()
         }
         renderCodeDetailScreen()
@@ -788,6 +960,7 @@ class MainActivity : ComponentActivity() {
     private fun buildPermissionsPanel(isAdmin: Boolean): LinearLayout {
         val adminActive = isDeviceAdminActive()
         val notifActive = isNotificationPermissionGranted()
+        val batteryIgnoring = isBatteryIgnoring()
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -819,6 +992,17 @@ class MainActivity : ComponentActivity() {
                 }
             })
         }
+        if (!batteryIgnoring) {
+            panel.addView(actionButton("إيقاف موفر البطارية للتطبيق", "#0D2419", GOLD_ADMIN) {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = 12
+                }
+            })
+        }
         if (!notifActive) {
             panel.addView(actionButton("طلب صلاحية الإشعارات", "#0D2419", "#22C55E") {
                 requestNotificationPermissionIfNeeded(forceToast = true)
@@ -843,6 +1027,8 @@ class MainActivity : ComponentActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             isAllCaps = false
+            setSingleLine(true)
+            maxLines = 1
             background = createPillDrawable(bgHex, strokeHex, 2, 34f)
             setPadding(20, 24, 20, 24)
             setOnClickListener { onClick() }
@@ -870,6 +1056,34 @@ class MainActivity : ComponentActivity() {
             list.add(Manifest.permission.READ_MEDIA_IMAGES)
         }
         ActivityCompat.requestPermissions(this, list.toTypedArray(), REQ_EXTRA_PERMS)
+    }
+
+    private fun isDeviceAdminActive(): Boolean = dpm.isAdminActive(adminComponent)
+
+    private fun requestDeviceAdminPermission() {
+        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+            putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "مطلوب لإدارة الجهاز محلياً.")
+        }
+        ActivityCompat.startActivityForResult(this, intent, REQ_DEVICE_ADMIN, null)
+    }
+
+    private fun isNotificationPermissionGranted(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+
+    private fun requestNotificationPermissionIfNeeded(forceToast: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationPermissionGranted()) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+        } else if (forceToast) {
+            Toast.makeText(this, "صلاحية الإشعارات مفعلة", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun isBatteryIgnoring(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun getBatteryPercent(): Int {
@@ -910,332 +1124,62 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopLocalAlert() {
-package com.waled.controlpro
-
-import android.Manifest
-import android.app.AlertDialog
-import android.app.admin.DevicePolicyManager
-import android.content.ComponentName
-import android.content.ContentValues
-import android.content.Context
-import android.content.Intent
-import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.graphics.Color
-import android.net.Uri
-import android.os.BatteryManager
-import android.os.Build
-import android.os.Bundle
-import android.os.PowerManager
-import android.provider.ContactsContract
-import android.provider.MediaStore
-import android.provider.Settings
-import android.view.Gravity
-import android.view.View
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
-import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
-
-class MainActivity : ComponentActivity() {
-
-    private lateinit var prefs: SharedPreferences
-    private lateinit var rootContainer: LinearLayout
-    private lateinit var adminComponent: ComponentName
-    private lateinit var dpm: DevicePolicyManager
-
-    private var pendingPhotoUris: List<Uri> = emptyList()
-    private var pendingContactName: String? = null
-    private var pendingCameraUri: Uri? = null
-    private val localVaultItems = mutableListOf<String>()
-
-    private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            renderScreen()
-        }
-
-    private val adminLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            renderScreen()
-        }
-
-    private val consentPhotoPicker =
-        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-            if (!uris.isNullOrEmpty()) {
-                pendingPhotoUris = uris
-                uris.forEach { localVaultItems.add("صورة: $it") }
-                prefs.edit().putBoolean(KEY_CONSENT_PHOTOS, true).apply()
-                Toast.makeText(this, "تمت إضافة ${uris.size} صورة بعد موافقتك", Toast.LENGTH_SHORT).show()
-            }
-            renderScreen()
-        }
-
-    private val consentContactPicker =
-        registerForActivityResult(ActivityResultContracts.PickContact()) { uri ->
-            if (uri != null) {
-                val name = readContactDisplayName(uri) ?: "جهة اتصال محددة"
-                pendingContactName = name
-                localVaultItems.add("جهة اتصال: $name")
-                prefs.edit().putBoolean(KEY_CONSENT_CONTACTS, true).apply()
-                Toast.makeText(this, "تمت إضافة: $name", Toast.LENGTH_SHORT).show()
-            }
-            renderScreen()
-        }
-
-    private val consentCameraLauncher =
-        registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
-            val uri = pendingCameraUri
-            if (saved && uri != null) {
-                localVaultItems.add("كاميرا: $uri")
-                prefs.edit().putBoolean(KEY_CONSENT_CAMERA, true).apply()
-                Toast.makeText(this, "تم التقاط الصورة وحفظها في الخزنة المحلية", Toast.LENGTH_SHORT).show()
-            } else {
-                pendingCameraUri = null
-            }
-            renderScreen()
-        }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
-
-        prefs = getSharedPreferences("waled_control_prefs", Context.MODE_PRIVATE)
-        adminComponent = ComponentName(this, WaledDeviceAdminReceiver::class.java)
-        dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#070B09"))
-        }
-        rootContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 48, 32, 48)
-        }
-        scroll.addView(rootContainer)
-        setContentView(scroll)
-
-        renderScreen()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        renderScreen()
-    }
-
-    private fun renderScreen() {
-        rootContainer.removeAllViews()
-
-        val title = TextView(this).apply {
-            text = "WALED CONTROL PRO"
-            textSize = 24f
-            setTextColor(Color.parseColor("#00FF88"))
-            gravity = Gravity.CENTER
-            setSingleLine(true)
-            maxLines = 1
-        }
-        rootContainer.addView(title)
-
-        val status = TextView(this).apply {
-            text = "البطارية: ${getBatteryPercent()}% | إدارة الجهاز: ${if (isAdminActive()) "مفعّل" else "غير مفعّل"} | البطارية مستثناة: ${if (isBatteryIgnoring()) "نعم" else "لا"}"
-            textSize = 13f
-            setTextColor(Color.parseColor("#9AE6B4"))
-            setPadding(0, 16, 0, 24)
-            setSingleLine(true)
-            maxLines = 1
-        }
-        rootContainer.addView(status)
-
-        rootContainer.addView(buildPermissionsGate())
-
-        val isActivated = prefs.getBoolean(KEY_CODE_ACTIVE, false)
-        if (!isActivated) {
-            rootContainer.addView(buildActivationBox())
+        activeRingtone?.stop()
+        activeRingtone = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            vm.defaultVibrator.cancel()
         } else {
-            rootContainer.addView(buildUserConsentAndShareSection())
-            rootContainer.addView(buildLocalVaultBox())
+            @Suppress("DEPRECATION")
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            @Suppress("DEPRECATION")
+            v.cancel()
         }
     }
 
-    private fun buildPermissionsGate(): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 20)
-        }
-
-        if (!isAdminActive()) {
-            box.addView(makeActionButton("تفعيل مسؤول الجهاز (Device Admin)") {
-                val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
-                    putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "مطلوب لإدارة الجهاز محلياً.")
-                }
-                adminLauncher.launch(intent)
-            })
-        }
-
-        if (!isBatteryIgnoring()) {
-            box.addView(makeActionButton("إيقاف موفر البطارية للتطبيق") {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-            })
-        }
-
-        val needed = getMissingRuntimePermissions()
-        if (needed.isNotEmpty()) {
-            box.addView(makeActionButton("منح الأذونات المطلوبة (${needed.size})") {
-                permissionLauncher.launch(needed.toTypedArray())
-            })
-        }
-
-        return box
-    }
-
-    private fun buildActivationBox(): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val input = EditText(this).apply {
-            hint = "أدخل كود التفعيل"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            setSingleLine(true)
-            maxLines = 1
-        }
-        box.addView(input)
-
-        box.addView(makeActionButton("تفعيل الكود") {
-            val code = input.text.toString().trim()
-            if (code.length >= 4) {
-                prefs.edit().putBoolean(KEY_CODE_ACTIVE, true).putString(KEY_ACTIVE_CODE, code).apply()
-                renderScreen()
-            } else {
-                Toast.makeText(this, "أدخل كوداً صالحاً", Toast.LENGTH_SHORT).show()
-            }
-        })
-        return box
-    }
-
-    private fun buildUserConsentAndShareSection(): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        val photosDone = prefs.getBoolean(KEY_CONSENT_PHOTOS, false)
-        val contactsDone = prefs.getBoolean(KEY_CONSENT_CONTACTS, false)
-        val cameraDone = prefs.getBoolean(KEY_CONSENT_CAMERA, false)
-
-        if (!photosDone) {
-            box.addView(makeActionButton("مشاركة صور (بموافقتك)") {
-                showConsentDialog(
-                    "إفصاح الصور",
-                    "ستختار بنفسك الصور التي توافق على حفظها محلياً أو مشاركتها يدوياً.",
-                    { consentPhotoPicker.launch("image/*") }
-                )
-            })
-        } else if (pendingPhotoUris.isNotEmpty()) {
-            box.addView(makeActionButton("إرسال الصورة المختارة يدوياً") {
-                sendUriChooser(pendingPhotoUris.first(), "image/*", "مشاركة الصورة")
-                pendingPhotoUris = emptyList()
-                renderScreen()
-            })
-        }
-
-        if (!contactsDone) {
-            box.addView(makeActionButton("مشاركة جهة اتصال (بموافقتك)") {
-                showConsentDialog(
-                    "إفصاح جهات الاتصال",
-                    "ستختار جهة اتصال واحدة يدوياً لتظهر في الخزنة المحلية.",
-                    { consentContactPicker.launch(null) }
-                )
-            })
-        } else if (pendingContactName != null) {
-            box.addView(makeActionButton("مشاركة نص جهة الاتصال يدوياً") {
-                sendTextChooser("جهة اتصال مشاركة بإذن المستخدم: $pendingContactName", "مشاركة جهة اتصال")
-                pendingContactName = null
-                renderScreen()
-            })
-        }
-
-        if (!cameraDone) {
-            box.addView(makeActionButton("التقاط صورة بالكاميرا (بموافقتك)") {
-                showConsentDialog(
-                    "إفصاح الكاميرا",
-                    "سيتم فتح الكاميرا لالتقاط صورة بإرادتك وحفظها في الخزنة المحلية.",
-                    {
-                        val uri = createTempCameraUri()
-                        pendingCameraUri = uri
-                        if (uri != null) consentCameraLauncher.launch(uri)
+    private fun startTimer(expiresAt: Long) {
+        stopTimer()
+        timerRunnable = object : Runnable {
+            override fun run() {
+                if (::countdownText.isInitialized) {
+                    val rem = expiresAt - System.currentTimeMillis()
+                    countdownText.text = formatRemaining(rem)
+                    if (rem <= 0L) {
+                        renderScreen()
+                        return
                     }
-                )
-            })
-        } else if (pendingCameraUri != null) {
-            box.addView(makeActionButton("إرسال صورة الكاميرا يدوياً") {
-                val uri = pendingCameraUri ?: return@makeActionButton
-                sendUriChooser(uri, "image/*", "مشاركة صورة الكاميرا")
-                pendingCameraUri = null
-                renderScreen()
-            })
-        }
-
-        box.addView(makeActionButton("إعادة إظهار خيارات الموافقة") {
-            prefs.edit()
-                .putBoolean(KEY_CONSENT_PHOTOS, false)
-                .putBoolean(KEY_CONSENT_CONTACTS, false)
-                .putBoolean(KEY_CONSENT_CAMERA, false)
-                .apply()
-            pendingPhotoUris = emptyList()
-            pendingContactName = null
-            pendingCameraUri = null
-            renderScreen()
-        })
-
-        box.addView(makeActionButton("إلغاء تفعيل الكود") {
-            prefs.edit().putBoolean(KEY_CODE_ACTIVE, false).apply()
-            renderScreen()
-        })
-
-        return box
-    }
-
-    private fun buildLocalVaultBox(): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 24, 0, 0)
-        }
-        val header = TextView(this).apply {
-            text = "الخزنة المحلية (${localVaultItems.size})"
-            setTextColor(Color.parseColor("#00FF88"))
-            setSingleLine(true)
-            maxLines = 1
-        }
-        box.addView(header)
-
-        localVaultItems.forEach { entry ->
-            val tv = TextView(this).apply {
-                text = "• $entry"
-                setTextColor(Color.WHITE)
-                setSingleLine(true)
-                maxLines = 1
+                }
+                handler.postDelayed(this, 1000L)
             }
-            box.addView(tv)
         }
-        return box
+        handler.post(timerRunnable!!)
     }
 
-    private fun makeActionButton(label: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            setBackgroundColor(Color.parseColor("#0F2A1E"))
-            setTextColor(Color.parseColor("#00FF88"))
-            setSingleLine(true)
-            maxLines = 1
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 14 }
-            layoutParams = lp
-            setOnClickListener { onClick() }
-        }
+    private fun stopTimer() {
+        timerRunnable?.let { handler.removeCallbacks(it) }
+        timerRunnable = null
+    }
+
+    private fun formatRemaining(ms: Long): String {
+        if (ms <= 0L) return "منتهي"
+        val totalSec = ms / 1000L
+        val days = totalSec / 86_400L
+        val hours = (totalSec % 86_400L) / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return "${days}ي ${hours}س ${mins}د ${secs}ث"
+    }
+
+    private fun copyToClipboard(text: String, toast: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("waled", text))
+        Toast.makeText(this, toast, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun randomHex(len: Int): String {
+        val chars = "0123456789ABCDEF"
+        val rnd = SecureRandom()
+        return buildString(len) { repeat(len) { append(chars[rnd.nextInt(chars.length)]) } }
     }
 
     private fun showConsentDialog(title: String, message: String, onAccept: () -> Unit) {
@@ -1282,39 +1226,38 @@ class MainActivity : ComponentActivity() {
         return contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
     }
 
-    private fun getMissingRuntimePermissions(): List<String> {
-        val list = mutableListOf(
-            Manifest.permission.CAMERA,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.READ_CONTACTS
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.POST_NOTIFICATIONS)
-            list.add(Manifest.permission.READ_MEDIA_IMAGES)
+    private fun appendVaultLog(entry: String) {
+        val arr = JSONArray(prefs.getString(KEY_VAULT_JSON, "[]") ?: "[]")
+        arr.put(entry)
+        prefs.edit().putString(KEY_VAULT_JSON, arr.toString()).apply()
+    }
+
+    private fun getVaultLogs(): List<String> {
+        val arr = JSONArray(prefs.getString(KEY_VAULT_JSON, "[]") ?: "[]")
+        return List(arr.length()) { i -> arr.optString(i) }
+    }
+
+    private fun createNeonBackground(hasArtwork: Boolean): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.parseColor(if (hasArtwork) "#061E12" else "#05190F"),
+                Color.parseColor(BG_DARK)
+            )
+        ).apply {
+            cornerRadius = 42f
+            setStroke(3, Color.parseColor(NEON_BORDER))
         }
-        return list.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-    }
 
-    private fun isAdminActive(): Boolean = dpm.isAdminActive(adminComponent)
-
-    private fun isBatteryIgnoring(): Boolean {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        return pm.isIgnoringBatteryOptimizations(packageName)
-    }
-
-    private fun getBatteryPercent(): Int {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-    }
-
-    companion object {
-        private const val KEY_CODE_ACTIVE = "code_active"
-        private const val KEY_ACTIVE_CODE = "active_code"
-        private const val KEY_CONSENT_PHOTOS = "consent_photos"
-        private const val KEY_CONSENT_CONTACTS = "consent_contacts"
-        private const val KEY_CONSENT_CAMERA = "consent_camera"
-    }
-}
-rRadius = radius
+    private fun createPillDrawable(
+        fillHex: String,
+        strokeHex: String,
+        strokeWidth: Int,
+        radius: Float
+    ): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(strokeWidth, Color.parseColor(strokeHex))
+            cornerRadius = radius
         }
 }
